@@ -425,6 +425,93 @@ func TestNormalizeSchemaFuseStripsDeepRefs(t *testing.T) {
 	}
 }
 
+// TestNormalizeSchemaRecursiveDefsDoesNotOverflow 的测试动机是递归
+// $defs（树形/链表形 schema 的常规写法）展开后会自指：修复前归一化
+// 原地改写并把 $defs 目标子树与展开结果共享节点，形成环，深度保险丝
+// 触发的 stripLocalSchemaRefs 沿环无限递归导致进程栈溢出。修复后归一
+// 必须终止并产出可序列化的有限树。
+func TestNormalizeSchemaRecursiveDefsDoesNotOverflow(t *testing.T) {
+	const schema = `{
+		"$defs":{"node":{
+			"type":"object",
+			"properties":{
+				"child":{"$ref":"#/$defs/node"},
+				"name":{"type":"string"}
+			}
+		}},
+		"type":"object",
+		"properties":{"root":{"$ref":"#/$defs/node"}}
+	}`
+	dropped := 0
+	wire, err := normalizeSchema(json.RawMessage(schema), &dropped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(wire) {
+		t.Fatalf("normalized schema is not valid JSON: %s", wire)
+	}
+	if dropped == 0 {
+		t.Fatal("dropped = 0, want the self-reference to be counted as dropped")
+	}
+}
+
+// TestNormalizeSchemaSharedRefCopiesAreIndependent 的测试动机是同一
+// $defs 目标被多个属性引用时，归一化结果必须是彼此独立的拷贝：
+// 输入树保持只读，输出树可安全序列化，改一处扩展结果不得污染另一处。
+func TestNormalizeSchemaSharedRefCopiesAreIndependent(t *testing.T) {
+	const schema = `{
+		"$defs":{"payload":{
+			"type":"object",
+			"properties":{
+				"name":{"type":"string","default":"anonymous"},
+				"mode":{"type":"string","enum":["fast","deep"]}
+			},
+			"required":["name"]
+		}},
+		"type":"object",
+		"properties":{
+			"first":{"$ref":"#/$defs/payload"},
+			"second":{"$ref":"#/$defs/payload"}
+		}
+	}`
+	var input any
+	if err := json.Unmarshal([]byte(schema), &input); err != nil {
+		t.Fatal(err)
+	}
+	before := mustJSON(t, input)
+	dropped := 0
+	normalized := normalizeSchemaValue(input, input, map[string]bool{}, 0, &dropped)
+	if dropped != 0 {
+		t.Fatalf("dropped = %d, want 0", dropped)
+	}
+	if after := mustJSON(t, input); string(after) != string(before) {
+		t.Fatalf("input tree mutated:\nbefore %s\nafter  %s", before, after)
+	}
+	if _, err := json.Marshal(normalized); err != nil {
+		t.Fatalf("normalized output is not a finite tree: %v", err)
+	}
+	properties := normalized.(map[string]any)["properties"].(map[string]any)
+	firstName := properties["first"].(map[string]any)["properties"].(map[string]any)["name"].(map[string]any)
+	secondName := properties["second"].(map[string]any)["properties"].(map[string]any)["name"].(map[string]any)
+	firstName["type"] = "integer"
+	if secondName["type"] == "integer" {
+		t.Fatalf("expanded copies share schema nodes: first=%#v second=%#v", firstName, secondName)
+	}
+
+	dropped = 0
+	wire, err := normalizeSchema(json.RawMessage(schema), &dropped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dropped != 0 {
+		t.Fatalf("wire dropped = %d, want 0", dropped)
+	}
+	want := `{"properties":{"first":{"properties":{"mode":{"enum":["fast","deep"],"type":"string"},"name":{"default":"anonymous","type":"string"}},"required":["name"],"type":"object"},"second":{"properties":{"mode":{"enum":["fast","deep"],"type":"string"},"name":{"default":"anonymous","type":"string"}},"required":["name"],"type":"object"}},"type":"object"}`
+	if string(wire) != want {
+		t.Fatalf("wire schema = %s, want %s", wire, want)
+	}
+}
+
 // TestConvertToolDefinitionCountsDroppedRefsAcrossCache 的测试动机是
 // repairs 记账不能被缓存吃掉：同一 schema 首见（miss）与后续命中
 // （hit）发生同样的 $ref 剥除，两次都必须计入 SchemaRefDropped——
