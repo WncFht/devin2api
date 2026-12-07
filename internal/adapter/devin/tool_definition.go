@@ -796,78 +796,127 @@ const maxSchemaRefDepth = 32
 
 // normalizeSchemaValue 递归展开 $ref 并归一 schema 结构：root 是
 // 解析引用用的根文档，resolving 检测循环引用，depth 封顶防止病态
-// 嵌套无限膨胀。dropped 累计全部剥除的本地 $ref 键数。
+// 嵌套无限膨胀。dropped 累计全部剥除的本地 $ref 键数。输入树只读，
+// 输出每层都是新容器，调用方拿到的结果不回指输入或共享兄弟分支。
 func normalizeSchemaValue(value any, root any, resolving map[string]bool, depth int, dropped *int) any {
+	return normalizeSchemaValueCopy(value, root, resolving, depth, dropped, make(map[string]any))
+}
+
+// normalizeSchemaValueCopy 是 normalizeSchemaValue 的纯拷贝实现。
+// resolvedRefs 缓存已展开的引用目标：同一目标再次引用时克隆模板，
+// 既保证两个输出副本互不影响，也避免目标内循环引用的剥除数被重复记账。
+func normalizeSchemaValueCopy(value any, root any, resolving map[string]bool, depth int, dropped *int, resolvedRefs map[string]any) any {
 	if depth > maxSchemaRefDepth {
 		// 保险丝截断的子树原样放行会把残留 $ref 带上 wire——截断痕迹
 		// 重新引入本保险丝要防的上游 invalid_argument（兄弟合并还会把
 		// 截断目标的 $ref 反向注回父层）。与解不开/循环引用同语义剥键。
-		stripLocalSchemaRefs(value, dropped)
-		return value
+		return stripLocalSchemaRefs(value, dropped)
 	}
 	switch typed := value.(type) {
 	case []any:
+		normalized := make([]any, len(typed))
 		for index, item := range typed {
-			typed[index] = normalizeSchemaValue(item, root, resolving, depth+1, dropped)
+			normalized[index] = normalizeSchemaValueCopy(item, root, resolving, depth+1, dropped, resolvedRefs)
 		}
-		return typed
+		return normalized
 	case map[string]any:
-		if ref, ok := typed["$ref"].(string); ok && strings.HasPrefix(ref, "#") {
+		normalized := make(map[string]any, len(typed))
+		ref, isRef := typed["$ref"].(string)
+		localRef := isRef && strings.HasPrefix(ref, "#")
+		var resolvedObject map[string]any
+		if localRef {
 			if target, found := resolveLocalRef(root, ref); found && !resolving[ref] {
 				resolving[ref] = true
-				resolved := normalizeSchemaValue(target, root, resolving, depth+1, dropped)
+				resolved, cached := resolvedRefs[ref]
+				if !cached {
+					resolved = normalizeSchemaValueCopy(target, root, resolving, depth+1, dropped, resolvedRefs)
+					resolvedRefs[ref] = resolved
+				}
 				delete(resolving, ref)
-				delete(typed, "$ref")
-				// $ref 与兄弟键并存时合并：兄弟键覆盖被引用方的同名字段。
-				if resolvedObject, ok := resolved.(map[string]any); ok {
-					for key, child := range resolvedObject {
-						if _, exists := typed[key]; !exists {
-							typed[key] = child
-						}
-					}
+				if object, ok := cloneSchemaValue(resolved).(map[string]any); ok {
+					resolvedObject = object
 				}
 			} else {
 				// 本地引用解不开或构成循环：丢 $ref 保其余键。非 "#" 前缀
 				// 的 $ref 被上面守卫挡在分支外，原样透传上 wire。
-				delete(typed, "$ref")
 				*dropped++
 			}
 		}
 		for key, child := range typed {
-			// 业务值字面量里的 map 不是 schema，跳过防止误展开其中的 $ref 键。
-			if isSchemaLiteral(key) {
+			if localRef && key == "$ref" {
 				continue
 			}
-			typed[key] = normalizeSchemaValue(child, root, resolving, depth+1, dropped)
+			// 业务值字面量里的 map 不是 schema，原样克隆防止误展开其中的 $ref 键。
+			if isSchemaLiteral(key) {
+				normalized[key] = cloneSchemaValue(child)
+				continue
+			}
+			normalized[key] = normalizeSchemaValueCopy(child, root, resolving, depth+1, dropped, resolvedRefs)
 		}
-		return typed
+		// $ref 与兄弟键并存时合并：兄弟键覆盖被引用方的同名字段。
+		// resolvedObject 已经归一， inherited 键直接放入，不再二次递归。
+		for key, child := range resolvedObject {
+			if _, exists := normalized[key]; !exists {
+				normalized[key] = child
+			}
+		}
+		return normalized
 	default:
 		return value
 	}
 }
 
-// stripLocalSchemaRefs 剥掉子树里全部本地 $ref（"#/…"）键：深度保险丝
-// 截断后不再递归展开，残留 ref 是截断痕迹而非客户端语义。dropped 累计
-// 剥除数。isSchemaLiteral 业务字面量（const/enum/default 等）不剥——
-// 同名键在字面量里是数据；非本地 $ref（外部 URL）与正常深度同口径透传。
-// 遍历成本以截断子树自身大小为界，不做引用展开，无膨胀风险。
-func stripLocalSchemaRefs(value any, dropped *int) {
+// cloneSchemaValue 深拷贝 JSON 值容器；标量不可变，按原值返回。
+func cloneSchemaValue(value any) any {
+	switch typed := value.(type) {
+	case []any:
+		cloned := make([]any, len(typed))
+		for index, item := range typed {
+			cloned[index] = cloneSchemaValue(item)
+		}
+		return cloned
+	case map[string]any:
+		cloned := make(map[string]any, len(typed))
+		for key, child := range typed {
+			cloned[key] = cloneSchemaValue(child)
+		}
+		return cloned
+	default:
+		return value
+	}
+}
+
+// stripLocalSchemaRefs 返回剥掉全部本地 $ref（"#/…"）键的子树拷贝：
+// 深度保险丝截断后不再递归展开，残留 ref 是截断痕迹而非客户端语义。
+// dropped 累计剥除数。isSchemaLiteral 业务字面量（const/enum/default
+// 等）不剥——同名键在字面量里是数据；非本地 $ref（外部 URL）与正常
+// 深度同口径透传。遍历成本以截断子树自身大小为界，不做引用展开。
+func stripLocalSchemaRefs(value any, dropped *int) any {
 	switch typed := value.(type) {
 	case map[string]any:
-		if ref, ok := typed["$ref"].(string); ok && strings.HasPrefix(ref, "#") {
-			delete(typed, "$ref")
-			*dropped++
-		}
+		cleaned := make(map[string]any, len(typed))
 		for key, child := range typed {
+			if key == "$ref" {
+				if ref, ok := child.(string); ok && strings.HasPrefix(ref, "#") {
+					*dropped++
+					continue
+				}
+			}
 			if isSchemaLiteral(key) {
+				cleaned[key] = cloneSchemaValue(child)
 				continue
 			}
-			stripLocalSchemaRefs(child, dropped)
+			cleaned[key] = stripLocalSchemaRefs(child, dropped)
 		}
+		return cleaned
 	case []any:
-		for _, item := range typed {
-			stripLocalSchemaRefs(item, dropped)
+		cleaned := make([]any, len(typed))
+		for index, item := range typed {
+			cleaned[index] = stripLocalSchemaRefs(item, dropped)
 		}
+		return cleaned
+	default:
+		return value
 	}
 }
 
